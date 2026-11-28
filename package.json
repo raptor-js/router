@@ -1,6 +1,6 @@
 {
   "name": "@raptor-js/router",
-  "version": "0.25.0",
+  "version": "0.26.0",
   "description": "The Raptor router: routes, route groups and route params.",
   "license": "MIT",
   "homepage": "https://raptorjs.com",
