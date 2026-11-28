@@ -653,3 +653,112 @@ test("test route group with multiple middleware", async () => {
     "application/custom+json",
   );
 });
+
+test("test sibling param routes keep their own param names", async () => {
+  const kernel = new Kernel();
+  const router = new Router();
+
+  router.get("/users/:id", (context: Context) => ({
+    route: "user",
+    params: context.request.params,
+  }));
+
+  router.get("/users/:userId/posts", (context: Context) => ({
+    route: "posts",
+    params: context.request.params,
+  }));
+
+  kernel.add(router.handle);
+
+  const user = await kernel.respond(new Request(`${APP_URL}/users/5`));
+
+  assert.deepStrictEqual(await user.json(), {
+    route: "user",
+    params: { id: "5" },
+  });
+
+  const posts = await kernel.respond(new Request(`${APP_URL}/users/5/posts`));
+
+  assert.deepStrictEqual(await posts.json(), {
+    route: "posts",
+    params: { userId: "5" },
+  });
+});
+
+test("test static route is not shadowed by an earlier param sibling", async () => {
+  const kernel = new Kernel();
+  const router = new Router();
+
+  router.get("/users/:id", () => ({ route: "user" }));
+  router.get("/users/:userId/posts", () => ({ route: "posts" }));
+  router.get("/users/me/settings", () => ({ route: "settings" }));
+
+  kernel.add(router.handle);
+
+  const settings = await kernel.respond(
+    new Request(`${APP_URL}/users/me/settings`),
+  );
+
+  assert.deepStrictEqual(await settings.json(), { route: "settings" });
+
+  // "me" still falls back to the param route when the static branch fails.
+  const me = await kernel.respond(new Request(`${APP_URL}/users/me`));
+
+  assert.deepStrictEqual(await me.json(), { route: "user" });
+
+  const mePosts = await kernel.respond(
+    new Request(`${APP_URL}/users/me/posts`),
+  );
+
+  assert.deepStrictEqual(await mePosts.json(), { route: "posts" });
+});
+
+test("test params from a failed branch do not leak into the match", async () => {
+  const kernel = new Kernel();
+  const router = new Router();
+
+  router.get("/files/:id/meta", (context: Context) => ({
+    params: context.request.params,
+  }));
+
+  router.get("/files/*", (context: Context) => ({
+    params: context.request.params,
+  }));
+
+  kernel.add(router.handle);
+
+  const response = await kernel.respond(new Request(`${APP_URL}/files/a/b/c`));
+
+  assert.deepStrictEqual(await response.json(), { params: {} });
+});
+
+test("test routes differing only by param name share one param node", () => {
+  const router = new Router();
+
+  router.get("/users/:id", () => ({}));
+  router.get("/users/:userId/posts", () => ({}));
+
+  const users = router.getRouteTrees().get(HttpMethod.GET)!.getRootNode()
+    .children[0];
+
+  assert.strictEqual(users.paramChild?.pathname, ":");
+  assert.strictEqual(users.paramChild?.children[0].pathname, "posts");
+});
+
+test("test registering a conflicting route throws", () => {
+  const router = new Router();
+
+  router.get("/users/:id", () => ({}));
+
+  assert.throws(
+    () => router.get("/users/:userId", () => ({})),
+    /Route "\/users\/:userId" conflicts with existing route "\/users\/:id"/,
+  );
+
+  router.get("/about", () => ({}));
+
+  assert.throws(() => router.get("/about", () => ({})), /conflicts/);
+
+  // The same path under a different method is not a conflict.
+  router.post("/about", () => ({}));
+});

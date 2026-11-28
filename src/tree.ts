@@ -3,6 +3,13 @@ import type { Middleware } from "@raptor-js/types";
 import type { TreeNode } from "./interfaces/tree-node.ts";
 import type { TreeMatchResult } from "./interfaces/tree-match-result.ts";
 
+/**
+ * A radix-style route tree. Each depth has static children, at most one
+ * param child and at most one wildcard child. Param names are stored on the
+ * route's final node, so routes sharing a param position keep their own
+ * names. Matching prefers static, then param, then wildcard, and backtracks
+ * when a branch fails.
+ */
 export default class Tree {
   /**
    * The root node of the tree.
@@ -10,7 +17,6 @@ export default class Tree {
   private root: TreeNode = {
     pathname: "",
     children: [],
-    isWildcard: false,
   };
 
   /**
@@ -26,32 +32,40 @@ export default class Tree {
    * Add a route to the tree.
    *
    * @param route The route to add to the tree.
+   * @throws If a route with the same shape is already registered.
    */
   public add(route: Route) {
     let node = this.root;
 
-    const segments = route.config.pathname.split("/").filter((s) => s);
+    const pathname = route.config.pathname;
+
+    const segments = pathname.split("/").filter((s) => s);
+
+    const paramNames: string[] = [];
 
     for (const segment of segments) {
-      let child = node.children.find((c) => {
-        if (c.pathname === segment) {
-          return true;
-        }
+      if (segment.startsWith(":")) {
+        paramNames.push(segment.slice(1));
 
-        if (segment.startsWith(":") && c.paramName) {
-          return true;
-        }
+        node.paramChild ??= { pathname: ":", children: [] };
 
-        return false;
-      });
+        node = node.paramChild;
+
+        continue;
+      }
+
+      if (segment === "*") {
+        node.wildcardChild ??= { pathname: "*", children: [] };
+
+        node = node.wildcardChild;
+
+        continue;
+      }
+
+      let child = node.children.find((c) => c.pathname === segment);
 
       if (!child) {
-        child = {
-          pathname: segment,
-          children: [],
-          isWildcard: segment === "*",
-          paramName: segment.startsWith(":") ? segment.slice(1) : undefined,
-        };
+        child = { pathname: segment, children: [] };
 
         node.children.push(child);
       }
@@ -59,69 +73,106 @@ export default class Tree {
       node = child;
     }
 
+    if (node.handler) {
+      throw new Error(
+        `Route "${pathname}" conflicts with existing route "${node.route}".`,
+      );
+    }
+
     node.handler = route.config.handler;
 
     node.middleware = this.normaliseMiddleware(route.config.middleware);
+
+    node.paramNames = paramNames;
+
+    node.route = pathname;
   }
 
   /**
    * Match a tree node by path.
    *
    * @param path The path to match against tree nodes.
-   * @returns
+   * @returns The matched handler, middleware and params, or null.
    */
   public match(path: string): TreeMatchResult | null {
-    let node = this.root;
-
     const segments = path.split("/").filter((s) => s);
+
+    const values: string[] = [];
+
+    const node = this.matchNode(this.root, segments, 0, values);
+
+    if (!node?.handler) {
+      return null;
+    }
 
     const params: Record<string, string> = {};
 
-    for (const segment of segments) {
-      const child = node.children.find((c) => {
-        // Do we have an exact pathname match for this segment?
-        if (c.pathname === segment) {
-          return true;
-        }
-
-        // If we're dealing with a parameter.
-        if (c.paramName) {
-          params[c.paramName] = segment;
-
-          return true;
-        }
-
-        return false;
-      });
-
-      // If there's no children, handle wildcards.
-      if (!child) {
-        const wildcard = node.children.find((c) => c.isWildcard);
-
-        if (!wildcard?.handler) {
-          return null;
-        }
-
-        return {
-          handler: wildcard.handler,
-          middleware: wildcard.middleware,
-          params,
-        };
-      }
-
-      node = child;
-    }
-
-    // If we have no handler, return no match.
-    if (!node.handler) {
-      return null;
-    }
+    node.paramNames?.forEach((name, index) => {
+      params[name] = values[index];
+    });
 
     return {
       handler: node.handler,
       middleware: node.middleware,
       params,
     };
+  }
+
+  /**
+   * Find the node with a handler for the remaining segments, trying the
+   * static child, then the param child, then the wildcard child, and
+   * backtracking when a branch fails.
+   *
+   * @param node The node whose children are matched.
+   * @param segments The path segments.
+   * @param index The index of the segment to match.
+   * @param values The param values captured on the current branch.
+   * @returns The matched node, or null if no branch matches.
+   */
+  private matchNode(
+    node: TreeNode,
+    segments: string[],
+    index: number,
+    values: string[],
+  ): TreeNode | null {
+    if (index === segments.length) {
+      return node.handler ? node : null;
+    }
+
+    const segment = segments[index];
+
+    const child = node.children.find((c) => c.pathname === segment);
+
+    if (child) {
+      const found = this.matchNode(child, segments, index + 1, values);
+
+      if (found) {
+        return found;
+      }
+    }
+
+    if (node.paramChild) {
+      values.push(segment);
+
+      const found = this.matchNode(
+        node.paramChild,
+        segments,
+        index + 1,
+        values,
+      );
+
+      if (found) {
+        return found;
+      }
+
+      values.pop();
+    }
+
+    if (node.wildcardChild?.handler) {
+      return node.wildcardChild;
+    }
+
+    return null;
   }
 
   /**
